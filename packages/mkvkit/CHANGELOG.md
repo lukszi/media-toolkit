@@ -11,6 +11,21 @@ and not say so.
 
 ### Added
 
+- **`mkvkit merge`: one file from a base, a donor's tracks and sidecar
+  subtitles.** For a programme served as two files with the same picture and
+  one audio language each. The donor's video is proved identical to the
+  base's by stream hash before anything is written (refused otherwise, unless
+  `--skip-video-check`); the output is muxed under a part name and renamed;
+  language, name, default, original and hearing-impaired flags and the title
+  are set by output track index; and every output stream is verified against
+  its source (hash for base and donor tracks, cue count for an SRT sidecar)
+  to a PASS or FAIL. Dry run by default.
+- **`mkvkit verify` takes declared header changes.** `--expect-language`,
+  `--expect-name`, `--expect-default` and `--expect-title` hold the new file
+  to the declared value instead of reporting the edit as a difference, and a
+  codec id that the source container does not carry is a note. Payload
+  mismatches still always fail. Verifying a non-Matroska original no longer
+  asks the Matroska extractor to read it.
 - **`mkvkit health`: find the files whose payload is not there.** Stage 1
   glances at every video file under the roots -- a sampled zero-fill read,
   the container's declared extent, the tracks' durations against the
@@ -120,6 +135,12 @@ and not say so.
   this package uses.
 
 ### Fixed
+
+- **`langid` weights windows by their speech.** A short window could outvote
+  the windows that carry the speech, so a plainly German track was reported
+  as English. Counted windows are weighted by `speech_s`.
+- **`langid jobs` and `scan` check the detector first.** A missing extra is
+  reported before a job list is written, not after.
 
 - `swap`: a check that raised after the copy (a failing probe, Ctrl-C) left
   the unverified file live. The original is now put back before the error

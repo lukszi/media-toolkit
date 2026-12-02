@@ -44,6 +44,7 @@ mkvkit chapters selfcheck|plan                whether they fit, and what changes
 mkvkit tags     show                          the tags, and what they overrule
 mkvkit propedit FILE --track UID ...          change a header in place
 mkvkit remux    FILE --staging DIR            rebuild it without some tracks
+mkvkit merge    BASE --donor FILE --sub SRT   one file from a base, a donor's tracks and subtitles
 mkvkit verify   ORIGINAL BUILT                prove the difference is the one you asked for
 mkvkit swap     KEEPER REPLACEMENT            park the old file, put the new one in its path
 mkvkit copy     SOURCE DESTINATION [--move]   copy or move a file, proved on both sides
@@ -76,6 +77,49 @@ does not verify exits 1 and stays in staging, and must not be swapped in. It
 also prints the equivalent `mkvkit verify` command, with `--dropped`,
 `--default-moved` and `--chapters` already filled in, so the check can be
 repeated later -- the separate `verify` line above is that repeat.
+
+### Merging a second file's tracks: `mkvkit merge`
+
+A source that serves one programme as two files with the same picture and one
+language of audio each (plus a subtitle file beside one of them) is combined
+like this, dry run first:
+
+```
+mkvkit merge keeper.mkv --donor donor.mkv --sub subtitles.srt \
+    --out result.mkv --staging /srv/staging \
+    --language 0=und --language 1=eng --language 2=deu --language 3=deu \
+    --name 1=English --name 2=Deutsch --name "3=Deutsch (SDH)" \
+    --default 1 --original 1 --hearing-impaired 3 --title "The Quiet Harbour (1978)" \
+    --apply
+```
+
+The output is numbered base, donor, sidecars, and every per-track option uses
+that numbering; the dry run prints the layout and the muxer command. With
+`--apply`:
+
+1. the donor's first video stream is hashed against the base's (a stream copy,
+   no decoding) and the donor is refused if they differ -- `--skip-video-check`
+   is the explicit way past it, and the output says the check was skipped;
+2. the muxer writes `result.mkv.part`, renamed when it is done; an existing output
+   is not replaced without `--force`;
+3. every output stream is proved against its source -- payload hashes for the
+   base's and the donor's, the cue count for a sidecar -- and the headers and the
+   container title are checked against what was asked. The last line is PASS or
+   FAIL, and the exit code follows; a file that fails stays in staging.
+
+`--base-tracks` and `--donor-tracks` take track ids as `probe` lists them (the
+donor gives its audio tracks by default). Where `--default` is given for a
+track, every other track of its type is explicitly not the default. The
+library side is `mkvkit.merge.plan()`, `merge()` and `verify_output()`. Sidecars
+must be SRT. Note that a muxer may restate the codec headers of some video when
+it changes container (MPEG-4 part 2 in MP4 is one); the payload check then fails
+rather than passing a stream that is not the one that went in.
+
+The same header changes can be declared to `verify`, so a merge or a language
+fix is not reported as a difference:
+`--expect-language IDX=LANG`, `--expect-name IDX=NAME`, `--expect-default IDX`
+and `--expect-title TITLE` hold the new file to exactly the declared value,
+and a payload hash mismatch fails whatever is declared.
 
 ---
 
@@ -611,6 +655,14 @@ change and then requires exactly one audio track to carry it.
 `TracksDropped(replaced_chapters=...)` (`--chapters DOCUMENT`) holds the new
 file's marks to the document that was written in, instead of to the
 original's, and fails a file that ended up with more than one edition.
+
+Header changes that were the point are declared with a `HeaderExpectations`
+(`expect=` on any of the three, or `--expect-language`, `--expect-name`,
+`--expect-default` and `--expect-title` on the command line). Declaring a change
+excuses the difference from the original and nothing else: the new file must
+carry exactly the declared value, and a payload mismatch is never excused. When
+the original's container keeps no codec identifier (MP4), the identifier a
+conversion to Matroska adds is a note, not a difference.
 
 Some differences are notes, with their reasons: a modern language subtag
 appearing while the legacy element is unchanged; identifiers the muxer
