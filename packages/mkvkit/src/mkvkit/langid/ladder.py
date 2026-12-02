@@ -216,8 +216,19 @@ class Decision:
 
 
 # ----------------------------------------------------------------- aggregation
-def aggregate(vectors: Sequence[Mapping[str, float]], *, top: int = 5) -> Posterior:
+def aggregate(
+    vectors: Sequence[Mapping[str, float]],
+    *,
+    top: int = 5,
+    weights: Sequence[float] | None = None,
+) -> Posterior:
     """Combine window vectors into one posterior, as a geometric mean.
+
+    ``weights`` gives each window's share of the mean -- the seconds of speech
+    in it, where they were measured. A window with three seconds of speech
+    says less about a track than one with fifteen, and it is the thin one that
+    most often names a language the track does not speak. Without weights
+    every window counts the same. Weights of zero total are ignored.
 
     The geometric mean rather than the arithmetic one, because one window that
     is certain of something else should be able to sink a verdict:
@@ -234,32 +245,47 @@ def aggregate(vectors: Sequence[Mapping[str, float]], *, top: int = 5) -> Poster
     for vector in vectors:
         languages |= set(vector)
     count = len(vectors)
+    share = _shares(weights, count)
     scores: dict[str, float] = {}
     for language in languages:
         total = sum(
-            math.log(max(vector.get(language, 0.0), PROBABILITY_FLOOR))
-            for vector in vectors
+            weight * math.log(max(vector.get(language, 0.0), PROBABILITY_FLOOR))
+            for vector, weight in zip(vectors, share, strict=True)
         )
-        scores[language] = math.exp(total / count)
+        scores[language] = math.exp(total)
     ranked = sorted(scores.items(), key=lambda kv: -kv[1])
     winner = ranked[0][0]
     conf = ranked[0][1]
     runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
     agreed = sum(
-        1 for vector in vectors
+        weight
+        for vector, weight in zip(vectors, share, strict=True)
         if vector and max(vector, key=lambda k: vector[k]) == winner
     )
     return Posterior(
         ranked=tuple((lang, round(score, 6)) for lang, score in ranked[:top]),
         conf=round(conf, 4),
         margin=round(conf - runner_up, 4),
-        agree_frac=round(agreed / count, 3),
+        agree_frac=round(agreed, 3),
         counted=count,
     )
 
 
+def _shares(weights: Sequence[float] | None, count: int) -> list[float]:
+    """Each window's fraction of the whole, summing to one."""
+    if weights is not None and len(weights) == count:
+        total = sum(max(w, 0.0) for w in weights)
+        if total > 0:
+            return [max(w, 0.0) / total for w in weights]
+    return [1.0 / count] * count
+
+
 def trimmed_aggregate(
-    vectors: Sequence[Mapping[str, float]], *, frac: float = 0.20, min_counted: int = 5
+    vectors: Sequence[Mapping[str, float]],
+    *,
+    frac: float = 0.20,
+    min_counted: int = 5,
+    weights: Sequence[float] | None = None,
 ) -> Posterior:
     """Rule C's aggregate: drop the windows least favourable to the winner.
 
@@ -269,13 +295,22 @@ def trimmed_aggregate(
     search for a language the evidence likes, which is the opposite of what
     this is for.
     """
-    base = aggregate(vectors)
+    base = aggregate(vectors, weights=weights)
     winner = base.winner
     drop = int(len(vectors) * frac)
     if not winner or drop == 0 or len(vectors) < min_counted:
         return base
-    kept = sorted(vectors, key=lambda v: -v.get(winner, 0.0))[: len(vectors) - drop]
-    return replace(aggregate(kept), trimmed=drop)
+    share = (
+        list(weights) if weights is not None and len(weights) == len(vectors)
+        else [1.0] * len(vectors)
+    )
+    order = sorted(
+        range(len(vectors)), key=lambda i: -vectors[i].get(winner, 0.0)
+    )[: len(vectors) - drop]
+    return replace(
+        aggregate([vectors[i] for i in order], weights=[share[i] for i in order]),
+        trimmed=drop,
+    )
 
 
 def mixed_split(

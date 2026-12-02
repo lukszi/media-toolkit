@@ -11,8 +11,10 @@ diffed and the diff is the news.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
 from mkvkit.langid.ladder import Verdict
 from mkvkit.langid.report import TSV_COLUMNS, render_markdown, render_tsv, summarise
 from mkvkit.langid.review import Outcome, decide, rescan_queue
@@ -112,3 +114,75 @@ def test_the_tsv_survives_a_reason_containing_a_tab() -> None:
     outcomes = _outcomes()
     for row in render_tsv(outcomes).splitlines():
         assert len(row.split("\t")) == len(TSV_COLUMNS)
+
+
+# ------------------------------------------------ speechless windows do not vote
+def _real_world_evidence() -> TrackEvidence:
+    """A track that is plainly German, as five windows once reported it.
+
+    Two windows carry almost all the speech and say German with near
+    certainty. One short window says Spanish, and the detector's top list for
+    it does not even mention German. Two windows have no speech at all and
+    were not counted; what they say is a guess about music.
+    """
+    return TrackEvidence(
+        path="/srv/media/movies/The Quiet Harbour (1978)/keeper.mkv",
+        stream_index=1,
+        model="fixture",
+        existing_tag="deu",
+        runtime_s=6000.0,
+        windows=(
+            WindowResult(
+                120.0, {"deu": 0.998, "eng": 0.001}, speech_s=14.5, counted=True
+            ),
+            WindowResult(
+                1200.0, {"deu": 0.981, "eng": 0.01}, speech_s=3.7, counted=True
+            ),
+            WindowResult(
+                2400.0, {"spa": 0.33, "eng": 0.12, "fra": 0.05, "ita": 0.03, "por": 0.02},
+                speech_s=3.3, counted=True,
+            ),
+            WindowResult(3600.0, {"eng": 0.36, "nld": 0.1}, speech_s=0.0, counted=False),
+            WindowResult(4800.0, {"eng": 0.40, "nld": 0.1}, speech_s=0.0, counted=False),
+        ),
+    )
+
+
+def test_a_track_whose_speech_is_german_confirms_german() -> None:
+    outcome = decide(_real_world_evidence())
+    assert outcome.decision.verdict is Verdict.CONFIRM
+    assert outcome.decision.language == "deu"
+    assert outcome.decision.posterior.winner == "deu"
+    assert outcome.decision.posterior.counted == 3
+
+
+def test_windows_are_weighted_by_the_speech_in_them() -> None:
+    """The same three counted windows, once with equal weight and once by speech."""
+    from mkvkit.langid.ladder import aggregate
+
+    vectors = [w.probabilities for w in _real_world_evidence().counted]
+    assert aggregate(vectors).winner == "eng"
+    weighted = aggregate(vectors, weights=[14.5, 3.7, 3.3])
+    assert weighted.winner == "deu"
+    assert weighted.agree_frac == pytest.approx(18.2 / 21.5, abs=0.001)
+
+
+def test_a_window_without_a_speech_measurement_means_equal_weights() -> None:
+    evidence = replace(
+        _real_world_evidence(),
+        windows=tuple(replace(w, speech_s=None) for w in _real_world_evidence().windows),
+    )
+    # no weights to go on: the old behaviour, which does not confirm this track
+    assert decide(evidence).decision.verdict is not Verdict.CONFIRM
+
+
+def test_uncounted_windows_never_reach_the_aggregate() -> None:
+    evidence = _real_world_evidence()
+    with_noise = replace(
+        evidence,
+        windows=(
+            *evidence.windows,
+            WindowResult(5000.0, {"eng": 0.999}, speech_s=0.0, counted=False),
+        ),
+    )
+    assert decide(with_noise).decision.posterior == decide(evidence).decision.posterior

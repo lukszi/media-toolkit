@@ -79,6 +79,19 @@ class Outcome:
         return self.decision.writes
 
 
+def _speech_weights(evidence: TrackEvidence) -> list[float] | None:
+    """Seconds of speech per counted window, or None when they were not measured.
+
+    A window that carries a measurement counts for as much as it has speech in
+    it. If any counted window has none recorded (no speech gate was used) the
+    weights are not comparable, and every window counts the same.
+    """
+    speech = [window.speech_s for window in evidence.counted]
+    if not speech or any(value is None for value in speech):
+        return None
+    return [float(value) for value in speech if value is not None]
+
+
 def decide(
     evidence: TrackEvidence,
     *,
@@ -95,9 +108,10 @@ def decide(
     """
     bar = bar or SettleBar()
     vectors = [window.probabilities for window in evidence.counted]
-    posterior: Posterior = aggregate(vectors)
+    weights = _speech_weights(evidence)
+    posterior: Posterior = aggregate(vectors, weights=weights)
     trimmed = trimmed_aggregate(
-        vectors, frac=bar.trim_frac, min_counted=bar.trim_min_counted
+        vectors, frac=bar.trim_frac, min_counted=bar.trim_min_counted, weights=weights
     )
     decision = settle(
         posterior,
