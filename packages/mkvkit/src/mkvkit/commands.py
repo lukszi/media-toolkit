@@ -37,6 +37,7 @@ import logging
 from pathlib import Path
 
 from . import integrity as integrity_module
+from . import merge as merge_module
 from . import plan as plan_module
 from . import remux as remux_module
 from . import swap as swap_module
@@ -776,6 +777,128 @@ def _quoted(path: Path) -> str:
     return f'"{text}"' if any(c in text for c in " ()'&") else text
 
 
+# ----------------------------------------------------------------------- merge
+def _register_merge(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    parser = subparsers.add_parser(
+        "merge",
+        help="one file from a base, tracks of a donor and sidecar subtitles, proved",
+        description=(
+            "Build one Matroska file from BASE, tracks taken from a DONOR file whose "
+            "video is proved identical to BASE's, and SRT sidecars. The output tracks "
+            "are numbered base, donor, sidecars; every per-track option below uses "
+            "that numbering (see the dry run for the layout)."
+        ),
+    )
+    parser.add_argument("base", type=Path, help="the file whose tracks and chapters are kept")
+    parser.add_argument("--donor", type=Path, default=None, metavar="FILE",
+                        help="a second file to take tracks from")
+    parser.add_argument("--base-tracks", default=None, metavar="IDS",
+                        help="track ids to keep from BASE, comma separated; default all")
+    parser.add_argument("--donor-tracks", default=None, metavar="IDS",
+                        help="track ids to take from the donor; default every audio track")
+    parser.add_argument("--sub", action="append", default=[], type=Path, metavar="FILE",
+                        help="an SRT file to add as a subtitle track (repeatable)")
+    parser.add_argument(
+        "--out", type=Path, required=True, metavar="PATH",
+        help="the output; a bare file name is written into the staging directory",
+    )
+    parser.add_argument(
+        "--staging", type=Path, default=None,
+        help="where a bare --out name goes; otherwise [paths].staging",
+    )
+    parser.add_argument("--skip-video-check", action="store_true",
+                        help="take donor tracks without proving its video is BASE's")
+    headers = parser.add_argument_group(
+        "headers", "Values for the OUTPUT's tracks, by output index."
+    )
+    headers.add_argument("--language", action="append", default=[], metavar="INDEX=LANG",
+                         help="language of an output track ('und' for none); repeatable")
+    headers.add_argument("--name", action="append", default=[], metavar="INDEX=NAME",
+                         help="name of an output track; repeatable")
+    headers.add_argument("--default", action="append", default=[], type=int, metavar="INDEX",
+                         help="this track is the default of its type, and every other "
+                              "track of that type is not; repeatable")
+    headers.add_argument("--original", action="append", default=[], type=int, metavar="INDEX",
+                         help="set the original-language flag; repeatable")
+    headers.add_argument("--hearing-impaired", action="append", default=[], type=int,
+                         metavar="INDEX", help="set the hearing-impaired flag; repeatable")
+    headers.add_argument("--title", default=None, help="the container title")
+    add_force_argument(parser)
+    add_write_arguments(parser)
+    parser.set_defaults(handler=_merge)
+
+
+def _ids(text: str | None, option: str) -> list[int] | None:
+    if text is None:
+        return None
+    try:
+        return [int(part) for part in text.split(",") if part.strip()]
+    except ValueError:
+        raise ValueError(f"{option}: {text!r} is not a comma separated list of ids") from None
+
+
+def _merge(args: argparse.Namespace, config: Config) -> int:
+    out: Path = args.out
+    if out.parent == Path("."):
+        staging = args.staging if args.staging is not None else config.paths.staging
+        if staging is None:
+            print(
+                "no staging directory: pass --staging, set [paths].staging, or give --out "
+                "a directory. A merge is never written next to its inputs by accident."
+            )
+            return 2
+        out = Path(staging) / out
+    try:
+        settings = verify_module.HeaderExpectations(
+            language=_index_pairs(args.language, "--language"),
+            name=_index_pairs(args.name, "--name"),
+            default=frozenset(args.default),
+            original=frozenset(args.original),
+            hearing_impaired=frozenset(args.hearing_impaired),
+            title=args.title,
+        )
+        base_ids = _ids(args.base_tracks, "--base-tracks")
+        donor_ids = _ids(args.donor_tracks, "--donor-tracks")
+    except ValueError as exc:
+        print(exc)
+        return 2
+    merge_plan = merge_module.plan(
+        probe(args.base, config=config),
+        probe(args.donor, config=config) if args.donor is not None else None,
+        list(args.sub),
+        output=out, base_tracks=base_ids, donor_tracks=donor_ids, settings=settings,
+        check_video=not args.skip_video_check, force=args.force,
+    )
+    print(merge_plan)
+    if not merge_plan.ok:
+        return 1
+    result = merge_module.merge(merge_plan, apply=args.apply, config=config)
+    for note in result.notes:
+        print(f"  note: {note}")
+    if not args.apply:
+        print("  mkvmerge " + " ".join(_quoted_arg(a) for a in result.command))
+        return 0
+    if result.proof is not None:
+        print(f"  {result.proof}")
+    for problem in result.problems:
+        print(f"  problem: {problem}")
+    if result.report is not None:
+        for line in str(result.report).splitlines():
+            print(f"  {line}")
+    if result.applied and not result.ok:
+        print(
+            f"  the merge at {result.output} did not verify; it stays in staging "
+            "and must not be swapped in"
+        )
+    elif result.applied:
+        print(f"  built {result.output}")
+    return 0 if result.ok else 1
+
+
+def _quoted_arg(text: str) -> str:
+    return f'"{text}"' if any(c in text for c in " ()'&") else text
+
+
 # ------------------------------------------------------------------------- swap
 def _register_swap(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     parser = subparsers.add_parser(
@@ -939,6 +1062,7 @@ REGISTRARS = {
     "propedit": _register_propedit,
     "verify": _register_verify,
     "remux": _register_remux,
+    "merge": _register_merge,
     "swap": _register_swap,
     "copy": _register_copy,
     "sidecars": _register_sidecars,
