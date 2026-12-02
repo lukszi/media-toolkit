@@ -366,6 +366,33 @@ def frames_identical(
     return bool(left) and left == right
 
 
+def _marks_and_tags(
+    path: Path, found: MediaProbe, run: Runner
+) -> tuple[chapters_xml.ChapterSet, TagSet]:
+    """The chapter marks and tags of one file, as far as its container allows.
+
+    The extractor that reads them back as documents reads Matroska only. A file
+    in another container (the source of a conversion, typically) gets its marks
+    from the decoder's view of them, and no tags: container tags of another
+    format are not Matroska tags, and comparing them would measure the
+    conversion.
+    """
+    if found.container.is_matroska:
+        chapters = (
+            chapters_xml.read_chapters(path, runner=run)
+            if found.chapter_count
+            else chapters_xml.ChapterSet()
+        )
+        return chapters, read_tags(path, runner=run) if found.tag_count else TagSet()
+    marks = chapters_xml.ChapterSet(
+        chapters=tuple(
+            chapters_xml.Chapter(start_ns=round(mark.start_s * 1e9), name=mark.title)
+            for mark in found.chapters
+        )
+    )
+    return marks, TagSet()
+
+
 def collect(
     path: Path | str,
     *,
@@ -377,12 +404,7 @@ def collect(
     target = Path(path)
     run = runner if runner is not None else default_runner(config)
     found = probe(target, runner=run)
-    chapters = (
-        chapters_xml.read_chapters(target, runner=run)
-        if found.chapter_count
-        else chapters_xml.ChapterSet()
-    )
-    tags = read_tags(target, runner=run) if found.tag_count else TagSet()
+    chapters, tags = _marks_and_tags(target, found, run)
     collected = stream_hashes(target, runner=run) if hashes else ()
     return Evidence(
         path=target,
@@ -406,12 +428,7 @@ def reheader(
     """
     run = runner if runner is not None else default_runner(config)
     found = probe(evidence.path, runner=run)
-    chapters = (
-        chapters_xml.read_chapters(evidence.path, runner=run)
-        if found.chapter_count
-        else chapters_xml.ChapterSet()
-    )
-    tags = read_tags(evidence.path, runner=run) if found.tag_count else TagSet()
+    chapters, tags = _marks_and_tags(evidence.path, found, run)
     return replace(evidence, probe=found, chapters=chapters, tags=tags)
 
 
@@ -842,14 +859,14 @@ def check_expectations(
         if track is not None and (track.name or "") != name:
             problems.append(f"track {index}: name is {track.name!r}, {name!r} was declared")
     flags = (
-        ("default", expect.default, lambda t: t.default),
-        ("original", expect.original, lambda t: t.original),
-        ("hearing-impaired", expect.hearing_impaired, lambda t: t.hearing_impaired),
+        ("default", "default", expect.default),
+        ("original", "original", expect.original),
+        ("hearing-impaired", "hearing_impaired", expect.hearing_impaired),
     )
-    for label, wanted_set, read in flags:
+    for label, attribute, wanted_set in flags:
         for index in sorted(wanted_set):
             track = track_at(index, f"the {label} flag")
-            if track is not None and read(track) is not True:
+            if track is not None and getattr(track, attribute) is not True:
                 problems.append(f"track {index}: the {label} flag is not set, but was declared")
 
 

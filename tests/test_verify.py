@@ -607,3 +607,14 @@ def test_a_payload_mismatch_fails_whatever_is_declared() -> None:
     built = evidence(digests=("v-one", "a-one", "SOMETHING-ELSE", "a-three"))
     result = compare(evidence(), built, delta)
     assert any("the payload differs" in p for p in result.problems)
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
+def test_evidence_from_an_mp4_does_not_ask_the_matroska_extractor_to_read_it(
+    media_fixtures: dict[str, Path],
+) -> None:
+    """The source of a conversion is not Matroska, and is the usual thing to verify."""
+    gathered = collect(media_fixtures["tiny_multitrack.mp4"], hashes=False)
+    assert gathered.probe.tracks
+    assert len(gathered.tags) == 0
