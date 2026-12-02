@@ -48,14 +48,15 @@ which changes the bytes and not one picture.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
 from .chapters import xml as chapters_xml
 from .config import Config
-from .probe import MediaProbe, probe
+from .langcodes import canonical
+from .probe import MediaProbe, Track, probe
 from .run import Runner, default_runner
 from .tags import TagSet, read_tags
 
@@ -67,10 +68,12 @@ __all__ = [
     "Comparison",
     "Evidence",
     "ExpectedDelta",
+    "HeaderExpectations",
     "HeaderOnly",
     "StreamHash",
     "TracksAppended",
     "TracksDropped",
+    "check_expectations",
     "collect",
     "compare",
     "describe",
@@ -143,6 +146,34 @@ class Evidence:
 
 
 # --------------------------------------------------------------- the expectation
+@dataclass(frozen=True)
+class HeaderExpectations:
+    """Header changes somebody meant to make, keyed on the new file's track index.
+
+    A header edit is the point of many rebuilds -- a wrong language corrected,
+    a track named, a flag moved, a title set -- and without a way to say so, the
+    comparison can only call every one of them a difference. Declaring one does
+    not switch the check off: the new file is held to *exactly the value that
+    was declared*, so a language edit that did not take is still a failure.
+    Everything not named stays held to the original. Payloads are never part of
+    this; a hash mismatch fails whatever is declared here.
+    """
+
+    language: Mapping[int, str] = field(default_factory=dict)
+    name: Mapping[int, str] = field(default_factory=dict)
+    default: frozenset[int] = frozenset()
+    original: frozenset[int] = frozenset()
+    hearing_impaired: frozenset[int] = frozenset()
+    #: None means the title was not declared and must be unchanged.
+    title: str | None = None
+
+    def __bool__(self) -> bool:
+        return bool(
+            self.language or self.name or self.default or self.original
+            or self.hearing_impaired or self.title is not None
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExpectedDelta:
     """What may be different. The base case: nothing at all.
@@ -152,6 +183,8 @@ class ExpectedDelta:
     """
 
     label: str = "no change"
+    #: Header edits that were made on purpose; see :class:`HeaderExpectations`.
+    expect: HeaderExpectations = field(default_factory=HeaderExpectations)
 
     def kept(self, original: Evidence) -> tuple[int, ...]:
         """Stream indexes of the original that must survive, in order."""
@@ -248,15 +281,24 @@ def stream_hashes(
     path: Path | str,
     *,
     algorithm: str = "md5",
+    streams: Sequence[str] = ("0",),
     runner: Runner | None = None,
     config: Config | None = None,
 ) -> tuple[StreamHash, ...]:
-    """One hash per stream, from a stream copy. A full read of the file."""
+    """One hash per stream, from a stream copy. A full read of the file.
+
+    ``streams`` are ffmpeg stream specifiers for ``-map`` (``0``, ``0:v:0``);
+    the hashes come back in that order, and ``index`` is the position in the
+    output, not the stream's index in the file.
+    """
     run = runner if runner is not None else default_runner(config)
+    maps: list[str] = []
+    for spec in streams:
+        maps += ["-map", spec]
     result = run(
         "ffmpeg",
         [
-            "-nostdin", "-v", "error", "-i", str(path), "-map", "0", "-c", "copy",
+            "-nostdin", "-v", "error", "-i", str(path), *maps, "-c", "copy",
             "-f", "streamhash", "-hash", algorithm, "-",
         ],
     )
@@ -412,9 +454,10 @@ def compare(
     if expectation.one_default_audio:
         _compare_default_audio(built, problems)
     _compare_streams(original, built, kept, expectation, problems, notes)
-    _compare_container(original, built, hashed > 0, problems, notes)
+    _compare_container(original, built, hashed > 0, expectation.expect, problems, notes)
     _compare_chapters(original, built, expectation.chapters, problems, notes)
     _compare_tags(original, built, _identifier_map(original, built, kept), problems, notes)
+    check_expectations(built, expectation.expect, problems)
     return Comparison(
         problems=tuple(problems),
         notes=tuple(notes),
@@ -494,17 +537,29 @@ def _compare_tracks(
     fields = ("type", "codec_id", "language", "name", "channels", "sample_rate",
               "forced", "enabled", "default", "pixel_dimensions")
     may_change = expectation.may_change
-    subtag_added = subtag_dropped = uid_changed = 0
+    expect = expectation.expect
+    subtag_added = subtag_dropped = uid_changed = codec_id_new = 0
     for old, new in zip(old_tracks, new_tracks, strict=False):
+        declared = {
+            "language": new.id in expect.language,
+            "name": new.id in expect.name,
+            "default": new.id in expect.default,
+        }
         for name in fields:
-            if name in may_change:
+            if name in may_change or declared.get(name, False):
+                continue
+            if name == "codec_id" and old.codec_id is None and new.codec_id:
+                # a container with no codec identifier of its own (MP4 keeps
+                # that in the sample entry) gains one in Matroska; every such
+                # conversion does, so it is a note and not a difference
+                codec_id_new += 1
                 continue
             if getattr(old, name) != getattr(new, name):
                 problems.append(
                     f"track {old.id}: {name} {getattr(old, name)!r} -> "
                     f"{getattr(new, name)!r}"
                 )
-        if old.language_ietf != new.language_ietf:
+        if old.language_ietf != new.language_ietf and not declared["language"]:
             if not old.language_ietf and new.language_ietf:
                 subtag_added += 1
             elif old.language_ietf and not new.language_ietf:
@@ -516,6 +571,12 @@ def _compare_tracks(
                 )
         if old.uid != new.uid:
             uid_changed += 1
+    if codec_id_new:
+        notes.append(
+            f"{codec_id_new} track(s) gained a codec identifier the source container "
+            "does not carry (None -> a Matroska codec id); the codec itself is "
+            "compared separately"
+        )
     if subtag_added:
         notes.append(
             f"{subtag_added} track(s) gained a modern language subtag; the legacy "
@@ -567,7 +628,8 @@ def _compare_streams(
     new_streams = list(built.probe.streams)
     language_may_change = "language" in expectation.may_change
     for old, new in zip(old_streams, new_streams, strict=False):
-        if old.language != new.language and not language_may_change:
+        declared = new.index in expectation.expect.language
+        if old.language != new.language and not language_may_change and not declared:
             problems.append(
                 f"stream {old.index}: the language a player resolves changed "
                 f"{old.language_raw!r} -> {new.language_raw!r}"
@@ -595,10 +657,17 @@ def _compare_container(
     original: Evidence,
     built: Evidence,
     hashes_matched: bool,
+    expect: HeaderExpectations,
     problems: list[str],
     notes: list[str],
 ) -> None:
-    if (original.probe.container.title or "") != (built.probe.container.title or ""):
+    if expect.title is not None:
+        if (built.probe.container.title or "") != expect.title:
+            problems.append(
+                f"the container title is {built.probe.container.title!r}, "
+                f"{expect.title!r} was declared"
+            )
+    elif (original.probe.container.title or "") != (built.probe.container.title or ""):
         problems.append(
             f"the container title changed: {original.probe.container.title!r} -> "
             f"{built.probe.container.title!r}"
@@ -732,6 +801,56 @@ def _compare_tags(
             f"{orphaned} tag value(s) belonged to tracks that are not in the new "
             "file and went with them"
         )
+
+
+def check_expectations(
+    built: Evidence, expect: HeaderExpectations, problems: list[str]
+) -> None:
+    """Hold the new file to every header value that was declared.
+
+    Declaring a change excuses the difference from the original, never the
+    result: a declared language that is not what the file now says is a
+    problem, from the track header and from what a player resolves alike.
+    """
+    tracks = {track.id: track for track in built.probe.tracks}
+    streams = {stream.index: stream for stream in built.probe.streams}
+
+    def track_at(index: int, what: str) -> Track | None:
+        track = tracks.get(index)
+        if track is None:
+            problems.append(f"{what} was declared for track {index} and there is none")
+        return track
+
+    for index, language in sorted(expect.language.items()):
+        track = track_at(index, "a language")
+        if track is None:
+            continue
+        wanted = canonical(language)
+        if track.effective_language != wanted:
+            problems.append(
+                f"track {index}: language is {track.effective_language!r}, "
+                f"{wanted!r} was declared"
+            )
+        stream = streams.get(index)
+        if stream is not None and stream.language != wanted:
+            problems.append(
+                f"stream {index}: the language a player resolves is "
+                f"{stream.language!r}, {wanted!r} was declared"
+            )
+    for index, name in sorted(expect.name.items()):
+        track = track_at(index, "a name")
+        if track is not None and (track.name or "") != name:
+            problems.append(f"track {index}: name is {track.name!r}, {name!r} was declared")
+    flags = (
+        ("default", expect.default, lambda t: t.default),
+        ("original", expect.original, lambda t: t.original),
+        ("hearing-impaired", expect.hearing_impaired, lambda t: t.hearing_impaired),
+    )
+    for label, wanted_set, read in flags:
+        for index in sorted(wanted_set):
+            track = track_at(index, f"the {label} flag")
+            if track is not None and read(track) is not True:
+                problems.append(f"track {index}: the {label} flag is not set, but was declared")
 
 
 def describe(evidence: Evidence) -> Iterable[str]:

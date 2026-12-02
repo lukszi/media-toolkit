@@ -30,6 +30,7 @@ where "it printed something" is not a signal.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import json
 import logging
@@ -613,7 +614,40 @@ def _register_verify(subparsers: argparse._SubParsersAction) -> None:  # type: i
         help="the chapter document the rebuild wrote in; the new file's marks are "
              "held to it instead of to the original's",
     )
+    expect = parser.add_argument_group(
+        "declared header changes",
+        "Edits that were the point. Each is held to exactly the value declared, "
+        "so an edit that did not take still fails; INDEX is the track's index in "
+        "BUILT. A payload hash mismatch fails whatever is declared here.",
+    )
+    expect.add_argument(
+        "--expect-language", action="append", default=[], metavar="INDEX=LANG",
+        help="the track now carries this language (repeatable); 'und' for none",
+    )
+    expect.add_argument(
+        "--expect-name", action="append", default=[], metavar="INDEX=NAME",
+        help="the track now carries this name (repeatable)",
+    )
+    expect.add_argument(
+        "--expect-default", action="append", default=[], type=int, metavar="INDEX",
+        help="the track now carries the default flag (repeatable)",
+    )
+    expect.add_argument(
+        "--expect-title", default=None, metavar="TITLE",
+        help="the container title is now this",
+    )
     parser.set_defaults(handler=_verify)
+
+
+def _index_pairs(values: list[str], option: str) -> dict[int, str]:
+    """``INDEX=VALUE`` pairs, or a message saying which one was not."""
+    out: dict[int, str] = {}
+    for value in values:
+        index, sep, text = value.partition("=")
+        if not sep or not index.strip().isdigit():
+            raise ValueError(f"{option}: {value!r} is not INDEX=VALUE")
+        out[int(index)] = text
+    return out
 
 
 def _verify(args: argparse.Namespace, config: Config) -> int:
@@ -632,6 +666,17 @@ def _verify(args: argparse.Namespace, config: Config) -> int:
                 _read_document(args.chapters) if args.chapters is not None else None
             ),
         )
+    try:
+        expect = verify_module.HeaderExpectations(
+            language=_index_pairs(args.expect_language, "--expect-language"),
+            name=_index_pairs(args.expect_name, "--expect-name"),
+            default=frozenset(args.expect_default),
+            title=args.expect_title,
+        )
+    except ValueError as exc:
+        print(exc)
+        return 2
+    delta = dataclasses.replace(delta, expect=expect)
     take_hashes = not args.header_only
     original = verify_module.collect(args.original, hashes=take_hashes, config=config)
     built = verify_module.collect(args.built, hashes=take_hashes, config=config)

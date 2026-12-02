@@ -113,6 +113,10 @@ class Track:
     display_dimensions: str | None = None
     uid: int | None = None
     number: int | None = None
+    #: The original-language and hearing-impaired flags; None where the muxer
+    #: that identified the file does not report them.
+    original: bool | None = None
+    hearing_impaired: bool | None = None
 
     @property
     def is_audio(self) -> bool:
@@ -493,7 +497,13 @@ def _track(raw: Mapping[str, Any]) -> Track:
         display_dimensions=_text(properties.get("display_dimensions")),
         uid=_int(properties.get("uid")),
         number=_int(properties.get("number")),
+        original=_flag(properties.get("flag_original")),
+        hearing_impaired=_flag(properties.get("flag_hearing_impaired")),
     )
+
+
+def _flag(value: Any) -> bool | None:
+    return None if value is None else bool(value)
 
 
 def _attachment(raw: Mapping[str, Any]) -> Attachment:

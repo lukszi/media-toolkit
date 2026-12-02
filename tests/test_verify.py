@@ -24,6 +24,7 @@ from mkvkit.tags import SimpleTag, Tag, TagSet, Targets
 from mkvkit.verify import (
     Evidence,
     ExpectedDelta,
+    HeaderExpectations,
     HeaderOnly,
     StreamHash,
     TracksAppended,
@@ -491,3 +492,118 @@ def test_evidence_from_a_file_with_chapters_carries_them(
     found = collect(media_fixtures["chapter_grid.mkv"], hashes=False)
     assert len(found.chapters) == 12
     assert found.hashed is False
+
+
+# ---------------------------------------------------- declared header changes
+def _without_codec_ids(data: dict[str, Any]) -> dict[str, Any]:
+    """The same description as a container that keeps no codec id in its headers."""
+    for track in data["tracks"]:
+        track["properties"].pop("codec_id", None)
+    return data
+
+
+def _edited(
+    *, languages: Sequence[str] = ("eng", "deu", "fra"), default_on: int | None = None,
+    names: dict[int, str] | None = None, title: str | None = None,
+) -> Evidence:
+    """A built file whose headers differ from ``evidence()`` in the ways asked for."""
+    data = identified(languages=languages, title=title)
+    for track in data["tracks"]:
+        track["properties"]["default_track"] = track["id"] == default_on
+        if names and track["id"] in names:
+            track["properties"]["track_name"] = names[track["id"]]
+    return evidence(identify=data, probe_json=probed(languages=languages))
+
+
+def test_an_undeclared_language_edit_is_a_failure() -> None:
+    result = compare(evidence(), _edited(languages=("eng", "eng", "fra"), default_on=1))
+    assert not result.ok
+
+
+def test_a_declared_language_edit_passes() -> None:
+    delta = HeaderOnly(
+        fields=frozenset(),
+        expect=HeaderExpectations(language={2: "eng"}, default=frozenset({1})),
+    )
+    built = _edited(languages=("eng", "eng", "fra"), default_on=1)
+    result = compare(evidence(), built, delta)
+    assert result.ok, result.problems
+
+
+def test_a_declared_language_that_did_not_take_is_a_failure() -> None:
+    delta = TracksAppended(
+        expect=HeaderExpectations(language={2: "eng"}, default=frozenset({1}))
+    )
+    result = compare(evidence(), _edited(default_on=1), delta)
+    assert not result.ok
+    assert any("track 2: language is 'deu', 'eng' was declared" in p for p in result.problems)
+    assert any("stream 2" in p for p in result.problems)
+
+
+def test_a_declared_language_edit_excuses_only_the_track_it_names() -> None:
+    delta = TracksAppended(
+        expect=HeaderExpectations(language={2: "eng"}, default=frozenset({1}))
+    )
+    built = _edited(languages=("eng", "eng", "spa"), default_on=1)
+    result = compare(evidence(), built, delta)
+    assert [p for p in result.problems if "track 3" in p]
+    assert not [p for p in result.problems if "track 2" in p]
+
+
+def test_a_declared_name_must_be_the_name_the_file_has() -> None:
+    delta = TracksAppended(
+        expect=HeaderExpectations(name={1: "English"}, default=frozenset({1}))
+    )
+    ok = compare(evidence(), _edited(default_on=1, names={1: "English"}), delta)
+    assert ok.ok, ok.problems
+    wrong = compare(evidence(), _edited(default_on=1, names={1: "Other"}), delta)
+    assert any("name is 'Other', 'English' was declared" in p for p in wrong.problems)
+
+
+def test_a_declared_default_flag_must_be_set() -> None:
+    delta = TracksAppended(expect=HeaderExpectations(default=frozenset({2})))
+    built = _edited(default_on=1)
+    result = compare(evidence(), built, delta)
+    assert any("default flag is not set" in p for p in result.problems)
+
+
+def test_a_declared_title_excuses_the_change_and_is_checked() -> None:
+    delta = TracksAppended(expect=HeaderExpectations(title="A Title"))
+    good = compare(evidence(), _edited(title="A Title", default_on=1), delta)
+    assert not [p for p in good.problems if "title" in p]
+    bad = compare(evidence(), _edited(title="Another", default_on=1), delta)
+    assert any("'Another', 'A Title' was declared" in p for p in bad.problems)
+
+
+def test_a_declaration_for_a_track_that_does_not_exist_is_a_failure() -> None:
+    delta = TracksAppended(expect=HeaderExpectations(language={9: "eng"}))
+    result = compare(evidence(), _edited(default_on=1), delta)
+    assert any("track 9" in p for p in result.problems)
+
+
+def test_a_new_codec_id_from_a_container_that_has_none_is_a_note() -> None:
+    """Every MP4 to MKV conversion produces it; it is not a difference."""
+    original = evidence(
+        identify=_without_codec_ids(identified()), name="tiny_multitrack.mp4",
+    )
+    result = compare(original, evidence())
+    assert result.ok, result.problems
+    assert any("codec identifier" in note for note in result.notes)
+
+
+def test_a_changed_codec_id_between_two_codec_ids_is_still_a_failure() -> None:
+    data = identified()
+    data["tracks"][1]["properties"]["codec_id"] = "A_OPUS"
+    result = compare(evidence(), evidence(identify=data))
+    assert any("codec_id 'A_FLAC' -> 'A_OPUS'" in p for p in result.problems)
+
+
+def test_a_payload_mismatch_fails_whatever_is_declared() -> None:
+    delta = HeaderOnly(
+        expect=HeaderExpectations(
+            language={1: "eng"}, name={1: "x"}, default=frozenset({1}), title="t"
+        ),
+    )
+    built = evidence(digests=("v-one", "a-one", "SOMETHING-ELSE", "a-three"))
+    result = compare(evidence(), built, delta)
+    assert any("the payload differs" in p for p in result.problems)
