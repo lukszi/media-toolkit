@@ -261,6 +261,8 @@ def test_the_model_cache_directory_from_the_configuration_reaches_the_model(
     from mkvkit.langid import worker
 
     seen: dict[str, Any] = {}
+    # the up-front import check is not what this test is about
+    monkeypatch.setattr("mkvkit.langid.cli.require_detector_runtime", lambda: None)
 
     class Stop(Exception):
         pass

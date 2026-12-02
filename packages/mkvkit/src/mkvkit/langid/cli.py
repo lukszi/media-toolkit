@@ -27,7 +27,7 @@ from .ladder import SettleBar
 from .report import render_markdown, render_tsv, summarise
 from .review import decide_all, rescan_queue
 from .sources import FilesystemSource, read_jobs, write_jobs
-from .worker import FfmpegExtractor, ResultLog, scan_track
+from .worker import FfmpegExtractor, ResultLog, require_detector_runtime, scan_track
 
 __all__ = ["register"]
 
@@ -73,6 +73,9 @@ def _no_verb(args: argparse.Namespace, _config: Config) -> int:
 def _jobs(args: argparse.Namespace, config: Config) -> int:
     from ..tools import find_tool
 
+    # the scan that reads this list needs the detector; find out before the
+    # list is written rather than when the scan is started on it
+    require_detector_runtime()
     source = FilesystemSource(
         roots=args.roots,
         ffprobe=find_tool("ffprobe", config=config),
@@ -92,6 +95,7 @@ def _scan(args: argparse.Namespace, config: Config) -> int:
     from ..tools import find_tool
     from .worker import WhisperDetector
 
+    require_detector_runtime()
     jobs = list(read_jobs(args.jobs))
     if args.limit:
         jobs = jobs[: args.limit]

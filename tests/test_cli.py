@@ -153,6 +153,23 @@ def test_a_missing_optional_dependency_names_the_install_line(
     assert "pip install" in capsys.readouterr().out
 
 
+def test_jobs_checks_the_detector_before_it_writes_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A list written for a scan that cannot run is a file to clean up later."""
+    import mkvkit.errors as errors
+
+    def refuse(name: str, *, extra: str, package: str = "mkvkit") -> None:
+        raise errors.ExtraRequired(name, extra=extra, package=package)
+
+    monkeypatch.setattr("mkvkit.langid.worker.require_module", refuse)
+    out = tmp_path / "jobs.jsonl"
+    code = mkvkit_cli.main(["langid", "jobs", str(tmp_path), "--out", str(out)])
+    assert code == 2
+    assert "pip install" in capsys.readouterr().out
+    assert not out.exists()
+
+
 def test_the_registry_only_contains_what_could_be_loaded() -> None:
     parser = mkvkit_cli.build_parser()
     assert "langid" in mkvkit_cli.REGISTRY

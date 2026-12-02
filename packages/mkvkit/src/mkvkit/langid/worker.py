@@ -69,6 +69,7 @@ __all__ = [
     "WhisperDetector",
     "Window",
     "WindowResult",
+    "require_detector_runtime",
     "scan_track",
     "window_starts",
 ]
@@ -296,6 +297,16 @@ def max_windows_for(runtime_s: float | None, window_s: float) -> int:
         return 0
     usable = max(0.0, runtime_s - OPENING_SKIP_S if runtime_s > SHORT_ITEM_S else runtime_s)
     return int(usable // window_s)
+
+
+def require_detector_runtime() -> None:
+    """Fail now, with the install line, if the detector cannot be loaded.
+
+    Asked first by every verb that will need the detector, so a missing extra
+    is found before a job list is written or a model path is resolved, not
+    after.
+    """
+    require_module("faster_whisper", extra="langid")
 
 
 # ---------------------------------------------------------------------- scanning
