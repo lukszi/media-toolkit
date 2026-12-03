@@ -338,9 +338,10 @@ def test_a_merge_is_built_under_a_temporary_name_and_every_stream_is_proved(
     assert result.report is not None
     assert [c.ok for c in result.report.checks] == [True] * 4
     assert str(result.report).splitlines()[-1] == "PASS"
+    # the title is part of the verdict, not something only this test looks at
+    assert "confirmed: title 'Example Film (2001)'" in str(result.report)
 
     found = probe(out)
-    assert found.container.title == "Example Film (2001)"
     assert [t.type for t in found.tracks] == ["video", "audio", "audio", "subtitles"]
     assert [t.language for t in found.tracks] == [None, "eng", "deu", "deu"]
     assert [t.name for t in found.tracks][1:] == ["English", "Deutsch", "Deutsch (SDH)"]
@@ -521,3 +522,17 @@ def test_a_stray_default_flag_fails_the_verdict(
     report = merge.verify_output(merge_plan, out, _hashes_of(sources, "base", "donor"))
     assert not report.ok
     assert any("track 3" in p and "default" in p for p in report.problems), report.problems
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
+def test_a_title_that_is_not_what_was_asked_fails_the_verdict(
+    sources: dict[str, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "result.mkv"
+    merge_plan = _plan(sources, out)
+    assert merge.merge(merge_plan, apply=True).ok
+    wrong = replace(merge_plan, settings=replace(SETTINGS, title="Another Film (2002)"))
+    report = merge.verify_output(wrong, out, _hashes_of(sources, "base", "donor"))
+    assert not report.ok
+    assert any("title" in p for p in report.problems), report.problems

@@ -36,8 +36,8 @@ default. The verdict holds every track to the flag it was given.
 **Every output stream is proved against the stream it came from.** Streams
 taken from the base or the donor are compared by hash with the source stream;
 a sidecar subtitle is compared by its cue count. The verdict is PASS only if
-all of them are, the headers are what was asked for, and nothing extra or
-missing is in the file. "The muxer exited zero" is not a verdict.
+all of them are, the headers and the container title are what was asked for,
+and nothing extra or missing is in the file. "The muxer exited zero" is not a verdict.
 
 Not verified, on purpose: the base's chapters, tags and attachments ride along
 unchanged (they are the base's), the donor and the sidecars contribute tracks
@@ -456,6 +456,8 @@ class MergeReport:
 
     checks: tuple[StreamCheck, ...] = ()
     problems: tuple[str, ...] = ()
+    #: header values that were declared and found, for the record
+    confirmed: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -463,6 +465,7 @@ class MergeReport:
 
     def __str__(self) -> str:
         lines = [str(check) for check in self.checks]
+        lines += [f"confirmed: {line}" for line in self.confirmed]
         lines += [f"problem: {problem}" for problem in self.problems]
         lines.append("PASS" if self.ok else "FAIL")
         return "\n".join(lines)
@@ -519,8 +522,19 @@ def verify_output(
     header: list[str] = []
     check_expectations(evidence, merge_plan.settings, header)
     problems += header
+    confirmed: list[str] = []
+    title = merge_plan.settings.title
+    if title is not None:
+        if found.container.title != title:
+            problems.append(
+                f"the container title is {found.container.title!r}, {title!r} was asked for"
+            )
+        else:
+            confirmed.append(f"title {title!r}")
     problems += _default_problems(merge_plan, found)
-    return MergeReport(checks=tuple(checks), problems=tuple(problems))
+    return MergeReport(
+        checks=tuple(checks), problems=tuple(problems), confirmed=tuple(confirmed)
+    )
 
 
 def _default_problems(merge_plan: MergePlan, found: MediaProbe) -> list[str]:
