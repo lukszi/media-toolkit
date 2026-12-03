@@ -581,6 +581,40 @@ def test_a_title_that_is_not_what_was_asked_fails_the_verdict(
 
 @pytest.mark.needs_ffmpeg
 @pytest.mark.needs_mkvtoolnix
+def test_a_merge_that_fails_its_verdict_does_not_replace_the_existing_output(
+    sources: dict[str, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "result.mkv"
+    out.write_bytes(b"the previous, good file")
+    lying = replace(_plan(sources, out, force=True), cues={sources["srt"]: 99})
+    result = merge.merge(lying, apply=True)
+    assert not result.ok
+    assert result.report is not None and not result.report.ok
+    assert out.read_bytes() == b"the previous, good file"
+    assert result.output is None
+    assert result.kept is not None and result.kept.exists()
+    assert result.kept.parent == out.parent and "failed" in result.kept.name
+    assert not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
+def test_an_output_that_appears_after_the_plan_is_not_replaced(
+    sources: dict[str, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "result.mkv"
+    merge_plan = _plan(sources, out)
+    assert merge_plan.ok
+    out.write_bytes(b"somebody else's file")
+    result = merge.merge(merge_plan, apply=True)
+    assert not result.ok
+    assert any("appeared" in p for p in result.problems), result.problems
+    assert out.read_bytes() == b"somebody else's file"
+    assert result.kept is not None and result.kept.exists()
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
 def test_files_with_attachments_merge_and_verify(
     sources: dict[str, Path], tmp_path: Path
 ) -> None:

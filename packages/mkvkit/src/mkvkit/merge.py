@@ -6,8 +6,9 @@ subtitle file beside one of them. Putting them in one Matroska file is easy to
 do and easy to get wrong in a way that only shows when somebody plays it, so
 the work is split the way every rebuild in this package is: :func:`plan`
 decides and can be read, :func:`command` writes the muxer invocation,
-:func:`build` runs it into staging, and :func:`verify_output` proves the
-result against the streams it was made from.
+:func:`build` runs it into a part file, and :func:`verify_output` proves that
+file against the streams it was made from before :func:`merge` puts it in
+place.
 
 The rules, none of them optional:
 
@@ -19,10 +20,12 @@ which the hash cannot see. A donor whose video differs is refused. The one
 way past that is an explicit override, and the report then says the check was
 skipped rather than passed.
 
-**The output is written under a temporary name and renamed when the muxer is
-done**, so an interrupted run never leaves something that looks finished. An
-existing output is never replaced without ``--force``, and the output is never
-one of the inputs.
+**The output is written under a temporary name and renamed only when it has
+been verified**, so an interrupted run never leaves something that looks
+finished and a file that fails never replaces anything: it is kept next to the
+target under a ``.failed`` name. An existing output is never replaced without
+``--force`` (checked again just before the rename), and the output is never
+one of the inputs, nor is the donor the base or a sidecar given twice.
 
 **Headers are the caller's to set, by the output's own track index.** Language,
 name, default, original and hearing-impaired flags, and the container title
@@ -80,7 +83,10 @@ __all__ = [
     "build",
     "command",
     "count_cues",
+    "defaults",
+    "failed_path",
     "merge",
+    "part_path",
     "plan",
     "prove_video",
     "verify_output",
@@ -638,12 +644,17 @@ class MergeResult:
 
     plan: MergePlan
     command: tuple[str, ...] = ()
+    #: the muxer ran and its file was verified (whatever the verdict)
     applied: bool = False
+    #: the verified file at its target; None unless it passed and was placed
     output: Path | None = None
     proof: VideoProof | None = None
     report: MergeReport | None = None
     problems: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    #: a built file that was not put at the target -- one that failed its
+    #: verdict, or a verified one whose target appeared in the meantime
+    kept: Path | None = None
 
     @property
     def ok(self) -> bool:
@@ -654,16 +665,31 @@ class MergeResult:
         return self.report.ok if self.report is not None else True
 
 
+def part_path(target: Path) -> Path:
+    """Where the muxer writes before the file is verified."""
+    return target.with_suffix(target.suffix + ".part")
+
+
+def failed_path(target: Path) -> Path:
+    """Where a build that failed its verdict is kept, next to the target.
+
+    No media extension, so nothing that scans for videos takes it for one.
+    """
+    return target.with_suffix(target.suffix + ".failed")
+
+
 def build(
     merge_plan: MergePlan, *, runner: Runner | None = None, config: Config | None = None
 ) -> tuple[Path | None, tuple[str, ...], tuple[str, ...]]:
-    """Mux into a part-file next to the output and rename it when the muxer is done.
+    """Mux into a part file next to the output. The part file is not renamed here.
 
-    Returns the output path (None when nothing was produced), problems, notes.
+    Returns the part file (None when nothing was produced), problems, notes.
+    The caller verifies the part file and only then puts it at the target;
+    see :func:`merge`.
     """
     run = runner if runner is not None else default_runner(config)
     target = merge_plan.output
-    part = target.with_suffix(target.suffix + ".part")
+    part = part_path(target)
     if part.exists():
         return None, (
             f"{part} already exists and is not replaced; remove it if it is a "
@@ -673,15 +699,16 @@ def build(
     notes: list[str] = []
     try:
         result = run("mkvmerge", command(merge_plan, output=part), ok=_MUX_OK)
-        if result.returncode == 1:
-            lines = result.tail.splitlines()
-            notes.append(f"the muxer warned: {lines[-1][:200] if lines else '(no message)'}")
-        if not part.exists() or part.stat().st_size == 0:
-            return None, ("the muxer produced nothing",), tuple(notes)
-        part.replace(target)
-    finally:
+    except BaseException:
         part.unlink(missing_ok=True)
-    return target, (), tuple(notes)
+        raise
+    if result.returncode == 1:
+        lines = result.tail.splitlines()
+        notes.append(f"the muxer warned: {lines[-1][:200] if lines else '(no message)'}")
+    if not part.exists() or part.stat().st_size == 0:
+        part.unlink(missing_ok=True)
+        return None, ("the muxer produced nothing",), tuple(notes)
+    return part, (), tuple(notes)
 
 
 def merge(
@@ -691,7 +718,12 @@ def merge(
     runner: Runner | None = None,
     config: Config | None = None,
 ) -> MergeResult:
-    """Prove, mux, verify. A dry run says what would happen and reads nothing big."""
+    """Prove, mux, verify, place. A dry run says what would happen and reads nothing big.
+
+    The muxed file is verified under its part name and put at the target only
+    on PASS. On FAIL it is kept next to the target under :func:`failed_path`
+    and an existing target is left as it was.
+    """
     argv = tuple(command(merge_plan))
     if not merge_plan.ok:
         return MergeResult(merge_plan, command=argv, problems=merge_plan.problems)
@@ -719,13 +751,35 @@ def merge(
                 problems=("the donor's video is not the base's; nothing was written",),
             )
 
-    output, problems, notes = build(merge_plan, runner=run)
-    if output is None:
+    part, problems, notes = build(merge_plan, runner=run)
+    if part is None:
         return MergeResult(
             merge_plan, command=argv, proof=proof, problems=problems, notes=notes
         )
-    report = verify_output(merge_plan, output, hashes, runner=run)
+    try:
+        report = verify_output(merge_plan, part, hashes, runner=run)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    target = merge_plan.output
+    if not report.ok:
+        failed = failed_path(target)
+        part.replace(failed)
+        return MergeResult(
+            merge_plan, command=argv, applied=True, proof=proof, report=report,
+            notes=notes, kept=failed,
+        )
+    if target.exists() and not merge_plan.force:
+        return MergeResult(
+            merge_plan, command=argv, applied=True, proof=proof, report=report,
+            notes=notes, kept=part,
+            problems=(
+                f"{target} appeared after the plan was made and is not replaced "
+                "without --force; the verified merge is left under its part name",
+            ),
+        )
+    part.replace(target)
     return MergeResult(
-        merge_plan, command=argv, applied=True, output=output, proof=proof,
+        merge_plan, command=argv, applied=True, output=target, proof=proof,
         report=report, notes=notes,
     )

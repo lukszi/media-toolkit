@@ -885,12 +885,15 @@ def _merge(args: argparse.Namespace, config: Config) -> int:
     if result.report is not None:
         for line in str(result.report).splitlines():
             print(f"  {line}")
-    if result.applied and not result.ok:
+    target = result.plan.output
+    if result.kept is not None and result.report is not None and not result.report.ok:
         print(
-            f"  the merge at {result.output} did not verify; it stays in staging "
-            "and must not be swapped in"
+            f"  the merge did not verify; it was kept as {result.kept} for inspection "
+            f"and must not be swapped in. {target} was not touched."
         )
-    elif result.applied:
+    elif result.kept is not None:
+        print(f"  the verified merge was kept as {result.kept}; {target} was not touched.")
+    elif result.output is not None:
         print(f"  built {result.output}")
     return 0 if result.ok else 1
 
