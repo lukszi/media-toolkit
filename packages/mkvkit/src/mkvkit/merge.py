@@ -14,7 +14,8 @@ The rules, none of them optional:
 **The donor's picture must be the base's picture.** Taking an audio track from
 another file is only safe if both files are the same cut, and the one thing a
 tool can check cheaply is that the video packets are identical -- a stream
-copy hashed on both sides. A donor whose video differs is refused. The one
+copy hashed on both sides -- and that both pictures start at the same time,
+which the hash cannot see. A donor whose video differs is refused. The one
 way past that is an explicit override, and the report then says the check was
 skipped rather than passed.
 
@@ -58,7 +59,7 @@ from pathlib import Path
 from typing import Final
 
 from .config import Config
-from .probe import MediaProbe, Track, probe
+from .probe import MediaProbe, Stream, Track, probe
 from .run import Runner, default_runner
 from .verify import (
     Evidence,
@@ -168,8 +169,48 @@ def _describe(track: Track) -> str:
 
 
 def _ids_line_up(found: MediaProbe) -> bool:
-    """The muxer's track ids are the decoder's stream indexes for this file."""
-    return [t.id for t in found.tracks] == [s.index for s in found.streams]
+    """The muxer's track ids are the decoder's stream indexes for this file.
+
+    Attached files and cover pictures are streams to the decoder and no tracks
+    to the muxer; they are left out of the comparison.
+    """
+    return [t.id for t in found.tracks] == [
+        s.index for s in found.streams if not s.is_attachment
+    ]
+
+
+#: Where neither file states a frame rate, how far apart two video starts may be.
+_START_TOLERANCE_S: Final = 0.02
+
+
+def _first_video_stream(found: MediaProbe) -> Stream | None:
+    return next(
+        (s for s in found.streams if s.type == "video" and not s.is_attachment), None
+    )
+
+
+def _start_problem(base: MediaProbe, donor: MediaProbe) -> str | None:
+    """The donor's picture starts at another time than the base's, by over half a frame.
+
+    The packet hash cannot see this: it ignores timestamps. The muxer keeps
+    each input's timestamps, so the donor's audio would land shifted by the
+    same amount against the base's picture.
+    """
+    left, right = _first_video_stream(base), _first_video_stream(donor)
+    if left is None or right is None:
+        return None
+    if left.start_time_s is None or right.start_time_s is None:
+        return None
+    rate = left.frame_rate or right.frame_rate
+    tolerance = 0.5 / rate if rate else _START_TOLERANCE_S
+    gap = right.start_time_s - left.start_time_s
+    if abs(gap) <= tolerance:
+        return None
+    return (
+        f"the donor's video starts at {right.start_time_s:.3f} s and the base's at "
+        f"{left.start_time_s:.3f} s; the donor's audio would be shifted by {gap:+.3f} s "
+        "against the base's picture"
+    )
 
 
 def plan(
@@ -286,6 +327,12 @@ def plan(
     base_has_video = any(t.type == "video" for t in tracks if t.origin == "base")
     if donor is not None and check_video and not base_has_video:
         problems.append("the base has no video, so the donor's video cannot be compared with it")
+    if donor is not None:
+        shifted = _start_problem(base, donor)
+        if shifted is not None and check_video:
+            problems.append(shifted)
+        elif shifted is not None:
+            notes.append(f"{shifted} (not refused: --skip-video-check)")
     problems += _settings_problems(wanted, tracks)
     if check_video and donor is not None:
         notes.append(
@@ -499,7 +546,12 @@ def verify_output(
     run = runner if runner is not None else default_runner(config)
     problems: list[str] = []
     found = probe(built, runner=run)
-    out_hashes = stream_hashes(built, algorithm=HASH_ALGORITHM, runner=run)
+    # the base's attachments ride along; they are streams to the decoder, not tracks
+    attached = {s.index for s in found.streams if s.is_attachment}
+    out_hashes = tuple(
+        h for h in stream_hashes(built, algorithm=HASH_ALGORITHM, runner=run)
+        if h.index not in attached
+    )
     wanted = len(merge_plan.tracks)
     if len(found.tracks) != wanted or len(out_hashes) != wanted:
         problems.append(
@@ -529,7 +581,7 @@ def verify_output(
             else:
                 checks.append(StreamCheck(track.index, True, f"{what}: payload identical"))
 
-    evidence = Evidence(path=built, probe=found, hashes=tuple(out_hashes))
+    evidence = Evidence(path=built, probe=found, hashes=out_hashes)
     header: list[str] = []
     check_expectations(evidence, merge_plan.settings, header)
     problems += header

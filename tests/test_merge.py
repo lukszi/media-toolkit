@@ -254,6 +254,34 @@ def test_the_same_sidecar_twice_is_refused(tmp_path: Path, cues_file: Path) -> N
     assert any("given twice" in p for p in result.problems), result.problems
 
 
+def test_a_donor_whose_video_starts_later_is_refused(tmp_path: Path) -> None:
+    """Identical packets with a different start time put the donor's audio out of sync."""
+    late = merge.plan(
+        described("a.mp4"), described("b.mp4", video_start=0.5), output=tmp_path / "o.mkv"
+    )
+    assert any("shifted" in p for p in late.problems), late.problems
+    # within half a frame (10 fps here) is the same start
+    close = merge.plan(
+        described("a.mp4"), described("b.mp4", video_start=0.02), output=tmp_path / "o.mkv"
+    )
+    assert close.ok, close.problems
+    # the override takes the donor anyway, and says what it did not check
+    skipped = merge.plan(
+        described("a.mp4"), described("b.mp4", video_start=0.5), output=tmp_path / "o.mkv",
+        check_video=False,
+    )
+    assert skipped.ok and any("shifted" in n for n in skipped.notes)
+
+
+def test_attached_files_do_not_stop_the_tracks_lining_up(tmp_path: Path) -> None:
+    result = merge.plan(
+        described("a.mkv", attachments=2), described("b.mkv", attachments=1),
+        output=tmp_path / "o.mkv",
+    )
+    assert result.ok, result.problems
+    assert [t.type for t in result.tracks] == ["video", "audio", "audio"]
+
+
 # ---------------------------------------------------------------- the verdict
 def hashes(*values: str) -> tuple[StreamHash, ...]:
     kinds = ("v", "a", "a", "s")
@@ -549,3 +577,50 @@ def test_a_title_that_is_not_what_was_asked_fails_the_verdict(
     report = merge.verify_output(wrong, out, _hashes_of(sources, "base", "donor"))
     assert not report.ok
     assert any("title" in p for p in report.problems), report.problems
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
+def test_files_with_attachments_merge_and_verify(
+    sources: dict[str, Path], tmp_path: Path
+) -> None:
+    """Fonts and cover art are streams to the decoder and no tracks to the muxer."""
+    mkvmerge = locate("mkvmerge")
+    assert mkvmerge is not None
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"not really a font")
+    cover = tmp_path / "cover.png"
+    _ffmpeg("-f", "lavfi", "-i", "color=red:size=32x32", "-frames:v", "1", str(cover))
+    with_files = {}
+    for name in ("base", "donor"):
+        target = tmp_path / f"{name}.mkv"
+        subprocess.run(
+            [mkvmerge, "-q", "-o", str(target),
+             "--attachment-mime-type", "font/ttf", "--attach-file", str(font),
+             "--attachment-mime-type", "image/png", "--attach-file", str(cover),
+             str(sources[name])],
+            check=True, capture_output=True,
+        )
+        with_files[name] = target
+    base, donor = probe(with_files["base"]), probe(with_files["donor"])
+    assert any(s.is_attachment for s in base.streams)
+    out = tmp_path / "out" / "result.mkv"
+    merge_plan = merge.plan(base, donor, [sources["srt"]], output=out, settings=SETTINGS)
+    assert merge_plan.ok, merge_plan.problems
+    result = merge.merge(merge_plan, apply=True)
+    assert result.ok, str(result.report) + str(result.problems)
+    # the base's attachments ride along
+    assert len(probe(out).attachments) == 2
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
+def test_a_donor_whose_picture_starts_later_is_refused(
+    sources: dict[str, Path], tmp_path: Path
+) -> None:
+    late = tmp_path / "tiny_multitrack.mp4"
+    _ffmpeg("-itsoffset", "0.5", "-i", str(sources["donor"]), "-c", "copy", str(late))
+    found = probe(late)
+    merge_plan = merge.plan(probe(sources["base"]), found, output=tmp_path / "result.mkv")
+    assert not merge_plan.ok
+    assert any("shifted" in p for p in merge_plan.problems), merge_plan.problems
