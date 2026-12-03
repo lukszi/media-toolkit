@@ -26,19 +26,34 @@ from tests.fixtures.make_fixtures import locate
 
 # --------------------------------------------------------------- pure planning
 def described(
-    name: str, kinds: tuple[str, ...] = ("video", "audio"), *, duration_ns: int = 2_000_000_000
+    name: str,
+    kinds: tuple[str, ...] = ("video", "audio"),
+    *,
+    duration_ns: int = 2_000_000_000,
+    video_start: float = 0.0,
+    attachments: int = 0,
+    defaults: tuple[bool, ...] | None = None,
+    container: str = "MP4/QuickTime",
 ) -> MediaProbe:
+    flags = defaults if defaults is not None else tuple(i == 0 for i in range(len(kinds)))
     tracks = [
         {"id": i, "type": kind, "codec": "x",
          "properties": {"codec_id": None, "language": "deu", "audio_channels": 2,
-                        "default_track": i == 0}}
+                        "default_track": flags[i]}}
         for i, kind in enumerate(kinds)
     ]
-    streams = [{"index": i, "codec_type": kind, "codec_name": "x"}
-               for i, kind in enumerate(kinds)]
+    streams: list[dict[str, Any]] = [
+        {"index": i, "codec_type": kind, "codec_name": "x",
+         "start_time": f"{video_start if kind == 'video' else 0.0:.6f}",
+         "avg_frame_rate": "10/1" if kind == "video" else "0/0"}
+        for i, kind in enumerate(kinds)
+    ]
+    # the decoder lists attached files as streams; the muxer does not list them as tracks
+    streams += [{"index": len(kinds) + j, "codec_type": "attachment", "codec_name": "ttf"}
+                for j in range(attachments)]
     return probe_from_json(
         f"/srv/media/{name}",
-        {"container": {"type": "MP4/QuickTime", "properties": {"duration": duration_ns}},
+        {"container": {"type": container, "properties": {"duration": duration_ns}},
          "tracks": tracks},
         {"streams": streams, "format": {"duration": "2.0", "size": "10"}},
         elements=(),
@@ -147,11 +162,83 @@ def test_the_muxer_command_sets_what_was_declared_and_nothing_more(
     # the one default that was declared; the other audio track is told it is not
     assert "--default-track-flag 1:1" in joined
     assert "--default-track-flag 1:0" in joined
-    # no default was declared for video or subtitles, so none is touched
-    assert "--default-track-flag 0:" not in joined
     # the donor and the sidecar bring tracks and nothing else
     assert joined.count("--no-chapters") == 2
     assert joined.count("--no-attachments") == 2
+
+
+def _flags_by_file(argv: list[str]) -> list[dict[int, str]]:
+    """The --default-track-flag values the command gives, one mapping per input file."""
+    files: list[dict[int, str]] = [{}]
+    position = argv.index("-o") + 2
+    while position < len(argv) and argv[position] != "--track-order":
+        arg = argv[position]
+        if arg == "--default-track-flag":
+            track, _, value = argv[position + 1].partition(":")
+            files[-1][int(track)] = value
+            position += 2
+        elif arg.startswith("--"):
+            position += 2 if arg not in (
+                "--no-video", "--no-audio", "--no-subtitles", "--no-chapters",
+                "--no-global-tags", "--no-attachments",
+            ) else 1
+        else:
+            files.append({})
+            position += 1
+    return files[:-1]
+
+
+def test_every_output_track_is_given_its_default_flag(tmp_path: Path, cues_file: Path) -> None:
+    """A track the command does not mention keeps the muxer's own default: yes."""
+    built = merge.plan(
+        described("a.mkv", defaults=(True, True), container="Matroska"),
+        described("b.mp4", defaults=(True, True)),
+        [cues_file], output=tmp_path / "result.mkv",
+        settings=HeaderExpectations(default=frozenset({2})),
+    )
+    assert built.ok, built.problems
+    base, donor, sidecar = _flags_by_file(merge.command(built))
+    # no video default was declared: the base's video keeps its own flag
+    assert base == {0: "1", 1: "0"}
+    # the declared default is the donor's audio; the base's audio is told it is not
+    assert donor == {1: "1"}
+    # nothing was declared for subtitles: a sidecar is never the default by accident
+    assert sidecar == {0: "0"}
+    assert merge.defaults(built) == {0: True, 1: False, 2: True, 3: False}
+
+
+def test_an_undeclared_type_keeps_the_base_flags_and_the_rest_are_not_default(
+    tmp_path: Path
+) -> None:
+    kinds = ("video", "audio", "audio")
+    built = merge.plan(
+        described("a.mkv", kinds, defaults=(False, False, True), container="Matroska"),
+        described("b.mp4", defaults=(True, True)),
+        output=tmp_path / "result.mkv",
+    )
+    base, donor = _flags_by_file(merge.command(built))
+    assert base == {0: "0", 1: "0", 2: "1"}
+    assert donor == {1: "0"}
+
+
+def test_a_base_that_states_no_default_flags_keeps_the_first_track_of_each_type(
+    tmp_path: Path
+) -> None:
+    """MP4 has no default flag; the muxer would otherwise make every track a default."""
+    kinds = ("video", "audio", "audio")
+    built = merge.plan(
+        described("a.mp4", kinds, defaults=(False, False, False)), output=tmp_path / "o.mkv"
+    )
+    (base,) = _flags_by_file(merge.command(built))
+    assert base == {0: "1", 1: "1", 2: "0"}
+
+
+def test_two_declared_defaults_of_one_type_are_refused(tmp_path: Path) -> None:
+    result = merge.plan(
+        described("a.mp4"), described("b.mp4"), output=tmp_path / "o.mkv",
+        settings=HeaderExpectations(default=frozenset({1, 2})),
+    )
+    assert any("more than one default" in p for p in result.problems), result.problems
 
 
 # ---------------------------------------------------------------- the verdict
@@ -258,6 +345,8 @@ def test_a_merge_is_built_under_a_temporary_name_and_every_stream_is_proved(
     assert [t.language for t in found.tracks] == [None, "eng", "deu", "deu"]
     assert [t.name for t in found.tracks][1:] == ["English", "Deutsch", "Deutsch (SDH)"]
     assert [t.default for t in found.tracks if t.type == "audio"] == [True, False]
+    # no subtitle default was declared, and a sidecar is not made the default
+    assert found.tracks[3].default is False
     assert found.tracks[1].original is True
     assert found.tracks[3].hearing_impaired is True
 
@@ -408,3 +497,27 @@ def test_a_header_that_is_not_what_was_asked_fails_the_verdict(
     report = merge.verify_output(wrong, out, truth)
     assert not report.ok
     assert any("track 1: language" in p for p in report.problems)
+
+
+def _hashes_of(sources: dict[str, Path], *names: str) -> dict[Path, tuple[StreamHash, ...]]:
+    from mkvkit.verify import stream_hashes
+
+    return {sources[n]: stream_hashes(sources[n], algorithm="sha256") for n in names}
+
+
+@pytest.mark.needs_ffmpeg
+@pytest.mark.needs_mkvtoolnix
+def test_a_stray_default_flag_fails_the_verdict(
+    sources: dict[str, Path], tmp_path: Path
+) -> None:
+    out = tmp_path / "result.mkv"
+    merge_plan = _plan(sources, out)
+    assert merge.merge(merge_plan, apply=True).ok
+    propedit = locate("mkvpropedit")
+    assert propedit is not None
+    # the sidecar (output track 3, the file's fourth track) made a default behind our back
+    subprocess.run([propedit, str(out), "--edit", "track:4", "--set", "flag-default=1"],
+                   check=True, capture_output=True)
+    report = merge.verify_output(merge_plan, out, _hashes_of(sources, "base", "donor"))
+    assert not report.ok
+    assert any("track 3" in p and "default" in p for p in report.problems), report.problems

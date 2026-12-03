@@ -26,9 +26,12 @@ one of the inputs.
 **Headers are the caller's to set, by the output's own track index.** Language,
 name, default, original and hearing-impaired flags, and the container title
 are all given for the file that comes out, because that is the only numbering
-that exists once three sources are one. Where a default is given for one track,
-every other track of its type is explicitly not the default: a file with two
-defaults plays whichever a player meets first.
+that exists once three sources are one. Every output track is given its
+default flag explicitly, because one left unset is a default to the muxer:
+where a default is given for one track, every other track of its type is not
+the default (two declared for one type are refused); for a type with none
+declared, the base's tracks keep their own flags and everything else is not the
+default. The verdict holds every track to the flag it was given.
 
 **Every output stream is proved against the stream it came from.** Streams
 taken from the base or the donor are compared by hash with the source stream;
@@ -112,6 +115,10 @@ class OutputTrack:
     source_id: int
     type: str
     description: str = ""
+    #: the default flag the track carries in its source (False for a sidecar).
+    #: A container with no such flag (MP4) states none; there the first track
+    #: of each type taken from it counts as its default, as a player takes it.
+    default: bool = False
 
     def __str__(self) -> str:
         return (
@@ -217,11 +224,16 @@ def plan(
             chosen = [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
         if not chosen:
             problems.append(f"nothing is taken from {found.path.name}")
+        stated = found.container.is_matroska
         for track in chosen:
+            own = track.default if stated else not any(
+                t.type == track.type for t in tracks if t.source == found.path
+            )
             tracks.append(
                 OutputTrack(
                     index=len(tracks), origin=origin, source=found.path,
                     source_id=track.id, type=track.type, description=_describe(track),
+                    default=own,
                 )
             )
 
@@ -298,7 +310,36 @@ def _settings_problems(settings: HeaderExpectations, tracks: Sequence[OutputTrac
         f"--language {index}={code}: not a language code"
         for index, code in sorted(settings.language.items()) if not _LANGUAGE.match(code)
     ]
+    by_type: dict[str, list[int]] = {}
+    for track in tracks:
+        if track.index in settings.default:
+            by_type.setdefault(track.type, []).append(track.index)
+    out += [
+        f"--default: {kind} tracks {indexes} are each declared the default; "
+        f"a type has at most one, and more than one default plays whichever "
+        "a player meets first"
+        for kind, indexes in sorted(by_type.items()) if len(indexes) > 1
+    ]
     return out
+
+
+def defaults(merge_plan: MergePlan) -> dict[int, bool]:
+    """The default flag every output track gets, by output index.
+
+    A type with a declared default: that track yes, every other track of the
+    type no. A type with none: the base's tracks keep the flag they have in the
+    base, and a donor's track or a sidecar is not the default -- left unset,
+    the muxer would make every one of them a default.
+    """
+    declared = merge_plan.settings.default
+    declared_types = {t.type for t in merge_plan.tracks if t.index in declared}
+    return {
+        t.index: (
+            t.index in declared if t.type in declared_types
+            else (t.default if t.origin == "base" else False)
+        )
+        for t in merge_plan.tracks
+    }
 
 
 # --------------------------------------------------------------------- command
@@ -315,11 +356,9 @@ def command(merge_plan: MergePlan, *, output: Path | None = None) -> list[str]:
     if settings.title is not None:
         argv += ["--title", settings.title]
 
-    # defaults: where one is declared for a type, every track of that type is
-    # told explicitly, so the old default cannot survive beside the new one
-    declared_types = {
-        t.type for t in merge_plan.tracks if t.index in settings.default
-    }
+    # every track is given its default flag explicitly: one the command does
+    # not mention is a default as far as the muxer is concerned
+    flags = defaults(merge_plan)
 
     files: list[Path] = [merge_plan.base]
     if merge_plan.donor is not None:
@@ -346,9 +385,7 @@ def command(merge_plan: MergePlan, *, output: Path | None = None) -> list[str]:
                 argv += ["--language", f"{i}:{settings.language[track.index]}"]
             if track.index in settings.name:
                 argv += ["--track-name", f"{i}:{settings.name[track.index]}"]
-            if track.type in declared_types:
-                is_default = 1 if track.index in settings.default else 0
-                argv += ["--default-track-flag", f"{i}:{is_default}"]
+            argv += ["--default-track-flag", f"{i}:{int(flags[track.index])}"]
             if track.index in settings.original:
                 argv += ["--original-flag", f"{i}:1"]
             if track.index in settings.hearing_impaired:
@@ -487,16 +524,14 @@ def verify_output(
 
 
 def _default_problems(merge_plan: MergePlan, found: MediaProbe) -> list[str]:
-    """Where a default was declared for a type, exactly those tracks carry it."""
+    """Every output track carries exactly the default flag the command gave it."""
     out: list[str] = []
-    declared = merge_plan.settings.default
-    for kind in {t.type for t in merge_plan.tracks if t.index in declared}:
-        flagged = {t.id for t in found.tracks if t.type == kind and t.default}
-        wanted = {t.index for t in merge_plan.tracks if t.type == kind and t.index in declared}
-        if flagged != wanted:
+    flags = {t.id: t.default for t in found.tracks}
+    for index, wanted in sorted(defaults(merge_plan).items()):
+        if index in flags and flags[index] != wanted:
             out.append(
-                f"{kind} tracks carry the default flag on {sorted(flagged)}, "
-                f"{sorted(wanted)} was declared"
+                f"track {index}: the default flag is {'set' if flags[index] else 'not set'}, "
+                f"the command {'set' if wanted else 'cleared'} it"
             )
     return out
 
