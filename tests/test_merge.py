@@ -282,6 +282,22 @@ def test_attached_files_do_not_stop_the_tracks_lining_up(tmp_path: Path) -> None
     assert [t.type for t in result.tracks] == ["video", "audio", "audio"]
 
 
+def test_the_printed_command_quotes_every_argument_safely() -> None:
+    import os
+    import shlex
+    import subprocess as sp
+
+    from mkvkit import commands
+
+    argv = ["-o", "out dir/result.mkv", "--title", 'He said "go" $HOME; & (2001)', "plain"]
+    line = commands._command_line(argv)
+    if os.name == "nt":
+        assert line == sp.list2cmdline(argv)
+        assert '\\"go\\"' in line
+    else:
+        assert shlex.split(line) == argv
+
+
 # ---------------------------------------------------------------- the verdict
 def hashes(*values: str) -> tuple[StreamHash, ...]:
     kinds = ("v", "a", "a", "s")

@@ -34,6 +34,10 @@ import dataclasses
 import functools
 import json
 import logging
+import os
+import shlex
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from . import integrity as integrity_module
@@ -844,7 +848,8 @@ def _merge(args: argparse.Namespace, config: Config) -> int:
         if staging is None:
             print(
                 "no staging directory: pass --staging, set [paths].staging, or give --out "
-                "a directory. A merge is never written next to its inputs by accident."
+                "as a path that includes a directory. A merge is never written next to "
+                "its inputs by accident."
             )
             return 2
         out = Path(staging) / out
@@ -876,7 +881,7 @@ def _merge(args: argparse.Namespace, config: Config) -> int:
     for note in result.notes:
         print(f"  note: {note}")
     if not args.apply:
-        print("  mkvmerge " + " ".join(_quoted_arg(a) for a in result.command))
+        print("  " + _command_line(["mkvmerge", *result.command]))
         return 0
     if result.proof is not None:
         print(f"  {result.proof}")
@@ -898,8 +903,11 @@ def _merge(args: argparse.Namespace, config: Config) -> int:
     return 0 if result.ok else 1
 
 
-def _quoted_arg(text: str) -> str:
-    return f'"{text}"' if any(c in text for c in " ()'&") else text
+def _command_line(argv: Sequence[str]) -> str:
+    """A command line that can be pasted into this platform's shell as it stands."""
+    if os.name == "nt":
+        return subprocess.list2cmdline(list(argv))
+    return shlex.join(argv)
 
 
 # ------------------------------------------------------------------------- swap
