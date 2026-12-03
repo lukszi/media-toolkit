@@ -170,11 +170,18 @@ class Stream:
     #: the duration the track's own statistics tag states (Matroska writes
     #: one per track), where the stream itself states none
     tagged_duration_s: float | None = None
+    #: frames per second, for a video stream that states a rate
+    frame_rate: float | None = None
 
     @property
     def stated_duration_s(self) -> float | None:
         """The track's duration as its headers state it, from either place."""
         return self.duration_s if self.duration_s is not None else self.tagged_duration_s
+
+    @property
+    def is_attachment(self) -> bool:
+        """An attached file or a cover picture: a stream to the decoder, no track to a muxer."""
+        return self.type == "attachment" or bool(self.disposition.get("attached_pic"))
 
 
 @dataclass(frozen=True)
@@ -558,6 +565,7 @@ def _stream(raw: Mapping[str, Any]) -> Stream:
             else {}
         ),
         tagged_duration_s=tagged,
+        frame_rate=_rate(raw.get("avg_frame_rate")) or _rate(raw.get("r_frame_rate")),
     )
 
 
@@ -648,6 +656,18 @@ def _float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return None if number != number else number  # a probe can answer "not a number"
+
+
+def _rate(value: Any) -> float | None:
+    """A rate as the decoder states it ("24000/1001"); None for "0/0" or nothing."""
+    text = _text(value)
+    if text is None:
+        return None
+    num, _, den = text.partition("/")
+    top, bottom = _float(num), _float(den or "1")
+    if top is None or not bottom or top <= 0:
+        return None
+    return top / bottom
 
 
 def describe(found: MediaProbe) -> Sequence[str]:
