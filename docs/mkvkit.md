@@ -99,18 +99,31 @@ that numbering; the dry run prints the layout and the muxer command. With
 
 1. the donor's first video stream is hashed against the base's (a stream copy,
    no decoding) and the donor is refused if they differ -- `--skip-video-check`
-   is the explicit way past it, and the output says the check was skipped;
-2. the muxer writes `result.mkv.part`, renamed when it is done; an existing output
-   is not replaced without `--force`;
-3. every output stream is proved against its source -- payload hashes for the
-   base's and the donor's, the cue count for a sidecar -- and the headers and the
-   container title are checked against what was asked. The last line is PASS or
-   FAIL, and the exit code follows; a file that fails stays in staging.
+   is the explicit way past it, and the output says the check was skipped. The
+   hash ignores timestamps, so the plan also compares when the two pictures
+   start: more than half a frame apart and the donor is refused, because its
+   audio would be shifted by that much against the base's picture;
+2. the muxer writes `result.mkv.part`;
+3. every stream of the part file is proved against its source -- payload hashes
+   for the base's and the donor's, the cue count for a sidecar -- and the
+   headers, every track's default flag and the container title are checked
+   against what was asked. The last line is PASS or FAIL, and the exit code
+   follows;
+4. only on PASS is the part file renamed to `result.mkv`. An existing output is
+   not replaced without `--force`, and that is checked again just before the
+   rename. On FAIL the file is kept as `result.mkv.failed` next to the target for
+   inspection, and an existing `result.mkv` is left exactly as it was.
 
 `--base-tracks` and `--donor-tracks` take track ids as `probe` lists them (the
-donor gives its audio tracks by default). Where `--default` is given for a
-track, every other track of its type is explicitly not the default. The
-library side is `mkvkit.merge.plan()`, `merge()` and `verify_output()`. Sidecars
+donor gives its audio tracks by default). Every output track is given its
+default flag explicitly -- a track the muxer is told nothing about becomes a
+default. Where `--default` is given for a track, every other track of its type
+is not the default, and two `--default`s for one type are refused; for a type
+with no `--default`, the base's tracks keep their own flags (from an MP4,
+which has none, the first track of each type) and the donor's tracks and the
+sidecars are not the default. The donor may not be the base, nor a sidecar be
+given twice. Attached files (fonts, cover art) in the base ride along and are
+not counted as tracks. The library side is `mkvkit.merge.plan()`, `merge()` and `verify_output()`. Sidecars
 must be SRT. Note that a muxer may restate the codec headers of some video when
 it changes container (MPEG-4 part 2 in MP4 is one); the payload check then fails
 rather than passing a stream that is not the one that went in.

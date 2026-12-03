@@ -14,12 +14,15 @@ and not say so.
 - **`mkvkit merge`: one file from a base, a donor's tracks and sidecar
   subtitles.** For a programme served as two files with the same picture and
   one audio language each. The donor's video is proved identical to the
-  base's by stream hash before anything is written (refused otherwise, unless
-  `--skip-video-check`); the output is muxed under a part name and renamed;
+  base's by stream hash, and the two pictures' start times compared, before
+  anything is written (refused otherwise, unless `--skip-video-check`);
   language, name, default, original and hearing-impaired flags and the title
-  are set by output track index; and every output stream is verified against
-  its source (hash for base and donor tracks, cue count for an SRT sidecar)
-  to a PASS or FAIL. Dry run by default.
+  are set by output track index, with every track's default flag written
+  explicitly; the output is muxed under a part name and every stream of it
+  verified against its source (hash for base and donor tracks, cue count for
+  an SRT sidecar), with the headers, default flags and title, to a PASS or
+  FAIL. Only a PASS is renamed into place; a FAIL is kept as `.failed` beside
+  the target and an existing output is not touched. Dry run by default.
 - **`mkvkit verify` takes declared header changes.** `--expect-language`,
   `--expect-name`, `--expect-default` and `--expect-title` hold the new file
   to the declared value instead of reporting the edit as a difference, and a
@@ -138,10 +141,12 @@ and not say so.
 
 - **`langid` weights windows by their speech.** A short window could outvote
   the windows that carry the speech, so a plainly German track was reported
-  as English. Counted windows are weighted by `speech_s`.
+  as English. Counted windows are weighted by `speech_s`, and so is the agree
+  fraction: it is now the share of counted *speech* that agrees, not of
+  windows, and the existing thresholds (0.80 for the standard bar, 0.90 for an
+  override, 0.60 for the language family) apply to that weighted fraction.
 - **`langid jobs` and `scan` check the detector first.** A missing extra is
   reported before a job list is written, not after.
-
 - `swap`: a check that raised after the copy (a failing probe, Ctrl-C) left
   the unverified file live. The original is now put back before the error
   travels on.
