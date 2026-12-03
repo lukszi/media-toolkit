@@ -200,6 +200,17 @@ def plan(
     for path in inputs:
         if target.resolve() == path.resolve():
             problems.append(f"the output is also an input ({path.name}); it is never overwritten")
+    if donor is not None and donor.path.resolve() == base.path.resolve():
+        problems.append(
+            f"the donor is the same file as the base ({base.path.name}); "
+            "a file is not merged with itself"
+        )
+    seen: set[Path] = set()
+    for sidecar in sidecars:
+        resolved = sidecar.resolve()
+        if resolved in seen:
+            problems.append(f"{sidecar.name}: the same sidecar is given twice")
+        seen.add(resolved)
     if target.exists() and not force:
         problems.append(f"{target} already exists and is not replaced; pass --force to replace it")
 

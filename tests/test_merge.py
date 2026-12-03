@@ -241,6 +241,19 @@ def test_two_declared_defaults_of_one_type_are_refused(tmp_path: Path) -> None:
     assert any("more than one default" in p for p in result.problems), result.problems
 
 
+def test_a_donor_that_is_the_base_is_refused(tmp_path: Path) -> None:
+    result = merge.plan(described("a.mp4"), described("a.mp4"), output=tmp_path / "o.mkv")
+    assert any("same file" in p for p in result.problems), result.problems
+
+
+def test_the_same_sidecar_twice_is_refused(tmp_path: Path, cues_file: Path) -> None:
+    again = tmp_path / "x" / ".." / cues_file.name
+    result = merge.plan(
+        described("a.mp4"), sidecars=[cues_file, again], output=tmp_path / "o.mkv"
+    )
+    assert any("given twice" in p for p in result.problems), result.problems
+
+
 # ---------------------------------------------------------------- the verdict
 def hashes(*values: str) -> tuple[StreamHash, ...]:
     kinds = ("v", "a", "a", "s")
